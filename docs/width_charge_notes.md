@@ -18,6 +18,42 @@
 | 10 | Where the edge comes from: by quintile of W, by key group, the attribution into common fills / new wins / wins given up, the adverse-selection table of production's own wins by W quintile | `10_edge` |
 | 11 | The candidate in one table; the variations; the monthly table; the summary line; registry and runtimes | `results_registry_width_charge.json` |
 
+## v7: the v6 notebook rebuilt from its write-up, with the review's fixes (2026-12-01)
+
+`muni_width_charge_research_v7.py` (and `.ipynb`) is a separate notebook, not an edit of the one above. It takes Sections 1 to 8 [1] of v1.0.3 unchanged in their stage functions, rebuilds what the v6 notebook added (exact prices through the pricing service, a markout net of the market, a band with a frozen scale, the replacement test of the band against the manual charge) from the write-up "Width charge v6: reproduction write-up", and changes what the review of that write-up found wrong. It writes only to `artifacts_width_charge_v7/`; the earlier notebooks' directories are read and never changed.
+
+**Run.** From the lab root on the hub, `git pull` the branch (or download the two files from the repository), open `muni_width_charge_research_v7.ipynb`, run all. Nothing needs configuring. What to expect:
+
+- *Stage cache.* A stage whose key (data, config fields, source) matches a file in `artifacts_width_charge/cache` is read from there (the log line says "cache of an earlier notebook, read only"). If the v6 notebook changed a stage function, that stage rebuilds into v7's own cache; the factor model is the long one (about an hour) and only the first time.
+- *Price store.* `artifacts_width_charge/pricing_cache_parts/`, `artifacts_width_charge/pricing_cache.parquet` and `artifacts_ipca_lab/pricing_cache.parquet` are loaded once, read only, into sorted hash arrays (a lookup is a binary search). New answers go to `artifacts_width_charge_v7/pricing_cache_parts/` as shards, written every 200 batches so an interrupted run keeps what it priced. The reproduction check asks the same inputs as v6, so it should be served from v6's store; the grid on the raw band form asks new quotes, a few tens of thousands per policy, four workers.
+- *Policy quotes.* Each policy's quote is a cached stage (`pol_...`), so a rerun reads the 45 of them; their valuation is recomputed from the price store every run, so no cached result can hold a stale price.
+
+**What changed against the write-up, and where to read it.**
+
+| Finding in the write-up | v7 | Section |
+|---|---|---|
+| Validity gate failed (1.35 to 1.44% of wins valued on the tangent, limit 0.5%); the warning blamed the service | One scoring population for every policy (logged yield and price, positive DV01, anchor price, an exact threshold), production's win count on it as the levelling target; the gate prints the cause of each tangent value | 10, 12 [1] |
+| Trailing centre on a band rescaled every month: the charged / credited split followed the month boundary | Term of record on the raw next-day half-width; both forms tabulated and plotted by day | 11 |
+| Markout net of the market on 28% of requests; fills with no other-side print dropped | Curve move on every request (own point, else the day's tenor-bucket median), factor move where loadings exist; ladders ending in "price only" so every request has a value | 9 |
+| Exit fixed by hand at five days; sign of D(PM, F) flipped across exits | Exit of record = lowest MAE against the realised WFTrade round trip among the full-coverage ladders, over horizons 3, 5, 10, 20, last or first print; the no-markout benchmark printed beside it; D(PM, F) under every exit | 9 [1], 13 [3] |
+| Capture ratio read with a denominator of either sign | Reported only where the request-day bootstrap 5th percentile of D(PM, F) is above zero | 13 [2] |
+| "Wide bands are the best fills" from a table the manual charge is not flat across | Band quintile x manual-charge class (below, at, above the month's usual), wins and lost-printed requests; slope of the net markout on the band inside each class | 14 |
+| The grid recomputed every run | Cached policy quotes | 12 [1] |
+
+**Read in this order.** (1) Section 13 [1], the reproduction check: this notebook with the write-up's definitions beside the write-up's numbers. It is a diagnostic, not an assert; the factor-move coverage and slope are printed in Section 9 [2]. (2) Section 9 [1]: the exit of record and whether it beats no markout at all. If it does not, the exact-price valuation is the one to read everywhere. (3) Section 11: the split table for the two forms. (4) Section 12 [2], Stage B: the four pairs with the manual charge kept against the contract (kept >= 95%, wins >= production, cover on kept wins down >= 1 cent). (5) Section 13 [2] and [3]: D(PM, F), the grid, the headline pair, and D(PM, F) under every exit. (6) Section 14. (7) The summary line and the pricing log at the end.
+
+**Signs and units.** Cover and price differences in cents per 100 par. Cover change on kept wins: minus is better (less left on the table); the write-up's "saving" has the opposite sign and is converted in the check table. `D` in bp per request, a request not won counting zero.
+
+**Config** (`RunConfig`, overridable through `MUNI_WC_CFG`): `exit_horizons`, `exit_record` (empty = the rule), `band_term` (`raw` | `calibrated`), `wref_month`, `eval_pairs`, `retention_floor`, `saving_target_cents`, `rpl_k_charge`, `rpl_k_credit`, `rpl_level_iters`, `rpl_level_range`, `rpl_mismatch_pp`, `gate_max`, `bootstrap_reps`, `v6_check`.
+
+**Tested** on the synthetic world: end to end through the notebook's own pricing client and store against a fake HTTP service (first run prices, second run reads every quote and every price back and prints the same summary), and with the service stubbed; the store has its own unit test (legacy caches of three shapes, a file without the key columns, failed rows asked again, the down rule, shards, compaction). Not run on desk data.
+
+**To send back** (text is enough): the reproduction check table; the exit grid and the "EXIT OF RECORD" lines; the band split table; the Stage B table and its reading; `D(PM, F)` by valuation, the five grid matrices, the headline table; the two readings of Section 13 [3]; the three tables of Section 14; the summary and the pricing log. All of it is also in `artifacts_width_charge_v7/results_registry_width_charge_v7.json`.
+
+```bash
+python3 tools/py2nb.py muni_width_charge_research_v7.py muni_width_charge_research_v7.ipynb
+```
+
 ## v1.0.3: the crossing grid (2026-11-03)
 
 The v1.0.2 run (data to October 30, the October 28 pfill in the schedule from the 29th) said the two-sided charge tightens 0.3 bp against a 17.6 bp median gap, so it pays cover on kept wins for a few hundred new wins, and that the street's winning trades richen most on wide bands. v1.0.3 unties what the two-sided charge tied together and sizes the credit from the data. Pre-registered as `width_charge_v103`; 25 settings in one cached stage (Section 8 [4]), scored like every other setting.
