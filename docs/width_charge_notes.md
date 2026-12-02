@@ -27,7 +27,7 @@
 **The revision.**
 
 - *Relative term* (`inv_kind = 'relative'`, the form of record): `b = -k (m / m_ref - 1)`, `m_ref` the marginal risk of the average winnable request of the previous 20 request days against today's book. Known at the open, scales with the book, credits about half the requests. `k` is the bp per 100% of excess marginal risk. The absolute kind stays in the term table.
-- *Levelling at equal DV01* as well as at equal win count; the flat formula F is levelled the same way as the policy compared with it. One optimizer pass per policy serves every levelling (17 new policy quotes in all, on the form of record).
+- *Levelling at equal DV01* as well as at equal win count; the flat formula F is levelled the same way as the policy compared with it. One optimizer pass per policy serves every levelling (9 new policy quotes in all, on the form of record).
 - *The reading*: on the DV01-levelled policies, less risk per unit of DV01 than the base and D not below zero beyond its interval at the exact price and under the exit of record. This was fixed after the first run and is recorded as such in the pre-registration.
 - *A direct test of the covariance*: the product of the bond's and the book's next-day moves in excess of the curve against the model's `(S q)_i` (slope, day-clustered t, and by quintile); the squared move against `S_ii`.
 - *The age of the book*: DV01-weighted days since each position was last zero, and the share held more than 30 days, by month. A book that only grows and never closes its positions points at exits WFTrade does not see.
