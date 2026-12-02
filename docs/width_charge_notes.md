@@ -18,6 +18,24 @@
 | 10 | Where the edge comes from: by quintile of W, by key group, the attribution into common fills / new wins / wins given up, the adverse-selection table of production's own wins by W quintile | `10_edge` |
 | 11 | The candidate in one table; the variations; the monthly table; the summary line; registry and runtimes | `results_registry_width_charge.json` |
 
+## v7.3: the market move to the exit's own date; the inventory term against its controls and the desk's tolerance (2026-12-02)
+
+**What the v7.2 run showed** (desk, July to October, relative term, manual charge kept, at production's DV01): risk per unit of DV01 down 1.3% (k = 0.5) to 8.5% (k = 4); wins kept 96.0% to 81.8%; net wins +834 to +7,071; cover on kept wins +0.54 to +1.64 cents; D at the exact price -0.011 to -0.035 bp (-$20k to -$93k a month); D under the exit of record positive but with bp and dollars disagreeing in sign on 9 of 16 rows. No k passed the reading. The covariance with the book had slope 0.53 pooled and was flat above the second quintile; 70% of requests took the mean loadings of their day, key group and tenor bucket.
+
+**A fault in Sections 9 to 13, fixed here.** The market move was netted over the whole horizon of the exit of record (20 business days on the desk) from a markout that ends at the exit's own date, a few days after the trade. `market_to(exit date)` now reads the curve's move and `beta' sum f` at the exit's own date (the print's or the mark's); the curve is pulled for each day of the holding period (the stage `market_path`, 20 calls to the pipeline, replaces `market_move`). Every number under "record, net of the market" changes: D(PM, F), the grid, the headline, the sensitivity table. The exact-price numbers and every cached policy quote are unchanged.
+
+**Section 15.**
+
+- *The desk's tolerance* (stated 2026-12-02): kept >= `retention_floor`, wins >= production, cover on kept wins up by at most `cover_tolerance_cents` (1 cent), risk per DV01 lower beyond its bootstrap interval, gate ok. Shown beside the earlier reading. D at the exact price counts only the price given up, so it cannot pass a term that buys risk reduction with price; a row inside the tolerance is judged on its price, the dollars a month for each 1% of risk per DV01 removed.
+- *Two controls* at the same k and levelling, manual charge kept: the same term with every bond given the mean loadings of its day x key group x tenor bucket, and a plain duration tilt (the bond's DV01 per 100 par against its trailing mean). If they remove a point of risk at the same price, the bond-specific covariance is not doing the work. Table "WHAT A POINT OF RISK COSTS".
+- *The covariance within the day* (slope and quintiles on both sides less their day mean), which is all a relative term uses.
+- *A request-day bootstrap interval* on the risk per DV01 change; *the validity gate* applied to every row.
+- *Production's wins* in cents per 100 par and dollars per fill, and with the tenor held fixed (quintiles inside month x tenor bucket).
+- *WFTrade flows by month* (bought, sold out of the book, sold with no position, sold / bought) beside the growth of the book.
+- k grid 0.25, 0.5, 1, 2, 4. 12 new policy quotes (the controls and k = 0.25); the rest are read from the cache.
+
+To send back: the flows table; the covariance table and the within-day quintiles; the two wins tables (plain and tenor fixed); the policy table; "WHAT A POINT OF RISK COSTS"; the READING; and, from Sections 9 and 13, the exit-of-record lines, the market-move line, D(PM, F) by valuation and the headline table.
+
 ## v7.2: the pricing client fix and the inventory term revised after its first run (2026-12-02)
 
 **The error.** The pricing service sends some answers as text, `'NaN'` included. The `price` column then held mixed types and `PricingStore.add` failed writing the shard. `_bt_post` now turns every number of the answer into a float (anything not finite is NaN), an answer with neither a price nor a yield is counted as "answered but not priceable", and `add` coerces the numeric columns before writing. The store's unit test covers it.
