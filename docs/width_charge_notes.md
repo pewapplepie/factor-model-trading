@@ -1,4 +1,4 @@
-# The width charge notebook (width charge v1.0.3)
+# The width charge notebook (width charge v1.0.3; v7 and v7.1 in their own sections)
 
 `muni_width_charge_research.py` is one notebook from the data to the backtest for the quoting change the variant programme (`muni_rfq_factor_variants`, v1.1 to v1.3) found worth putting live: a per-bond risk charge sized to the dispersion of the bond's own residual move, the "quantile width charge". It is written to be read by people who have not followed the lab and variant notebooks: every section says what it builds, why, and which plot to look at. It is self-contained: it reads the data pipeline directly and needs neither the lab's cache nor its handoff.
 
@@ -17,6 +17,19 @@
 | 9 | The backtest: pairs A (manual kept), B (manual removed vs production with it), C (both removed), D (the manual charge itself); comparators raw, at equal win rate (production through its own optimizer on the width grid, month by month) and levelled; the paired scorecard with three sceptical valuations and the realised round trip beside, week-clustered t, DV01-trimmed dollars, gross DV01 as the risk axis; pooled and month by month, scoring cached per setting | `09_frontier_points` (the settings as points on production's own frontier, one panel per month), `09_headline_bars`, `09_heatmaps` (month x setting), `09_cumulative` (the candidate's dollars by day) |
 | 10 | Where the edge comes from: by quintile of W, by key group, the attribution into common fills / new wins / wins given up, the adverse-selection table of production's own wins by W quintile | `10_edge` |
 | 11 | The candidate in one table; the variations; the monthly table; the summary line; registry and runtimes | `results_registry_width_charge.json` |
+
+## v7.1: the inventory term (2026-12-02)
+
+Section 15 of `muni_width_charge_research_v7` adds the term the inventory models of market making put where our charge sits (Ho and Stoll; Avellaneda and Stoikov; Gueant's RFQ model for bonds): the risk a request adds to the book the desk holds. Sections 1 to 14 are unchanged, so a rerun reads their stages and policy quotes from the cache and only Section 15 computes (24 new policy quotes).
+
+- **The term.** `m_i = (S q)_i + z_i S_ii / 2`, charged as `b = -k m / median |m|` (reference month). `S` is the covariance of daily yield moves from the factor model: `B Sigma_f B' + diag(residual variance)`, `Sigma_f` over every day strictly before the request date, the residual variance the bond's trailing one. `q` is the DV01 of the WFTrade book after the last fill strictly before the request date; `z` the request's DV01. *Hedged* (form of record, `inv_hedged`): curve hedged. *Unhedged*: the curve added as one factor every bond loads on with weight one.
+- **[1] The book.** Positions, par, net DV01 and the predicted 1-day sd (factor and residual parts) by month; the risk model checked against the book's realised daily P&L from Section 7 (the ratio of realised to predicted sd should be near 1).
+- **[2] The marginal risk of a request.** Coverage and where the loadings came from (own, day x key group x tenor bucket, day); the term at k = 1 by month with the share that is covariance with the book and how much of its variation is within the day; its rank correlation with production's risk, liquidity and manual charges, the band and the size; production's wins by marginal-risk quintile (the sd of what the fill did afterwards should rise with it).
+- **[3] In the optimizer.** For each k in `inv_k` and each form: added to production's charge as is; the same levelled to production's win count; in place of the manual charge, levelled. Each with wins kept and new, the cover change, D at the exact price and under the exit of record with intervals, and the risk the fills add to the book (1-day sd of the day's purchases with their covariance with the start-of-day book), the DV01 bought, and the risk per unit of DV01, all against the base.
+- **The reading, fixed before the run.** A k passes if, at production's win count, it lowers the risk added and D is not below zero beyond its bootstrap interval at the exact price and under the exit of record. The theory promises less risk for about the same P&L, not more P&L.
+- **Open loop.** The book is the desk's actual one. A policy that wins different bonds would have a different book the next day; the closed-loop replay (the policy's own book, day by day) is the next step only if a k passes.
+
+To send back: the three printed dictionaries of [1] and the book table; the term table, the correlation table and the quintile table of [2]; the two policy tables and the READING of [3].
 
 ## v7: the v6 notebook rebuilt from its write-up, with the review's fixes (2026-12-01)
 

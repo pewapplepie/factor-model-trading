@@ -28,6 +28,9 @@
 # | "Wide bands are the best fills" was read from a table the manual charge is not flat across | The band quintile crossed with the manual-charge class | 14 |
 # | The replacement grid recomputed on every run | Each policy's quote is a cached stage; valuations are recomputed from the price store | 12 |
 #
+# **v7.1** adds Section 15, the inventory term of the market-making literature: the charge is the risk a request adds to the book the desk holds,
+# from the factor model's covariance and the WFTrade positions. Sections 1 to 14 are unchanged, so their cached stages and policy quotes are reused.
+#
 # It first rebuilds the write-up's own numbers with the write-up's definitions and prints them side by side (Section 13 [1]), so a reader can see it
 # is the same machine before reading what changed.
 #
@@ -46,7 +49,8 @@
 # | 12 | The scoring population and machinery; Stage B, the band term with the manual charge kept |
 # | 13 | The replacement test: the reproduction check, the grid with the fixes, the dependence on the exit |
 # | 14 | The band against the manual charge |
-# | 15 | Summary, registry, runtimes |
+# | 15 | The inventory term: the WFTrade book, the marginal risk of a request from the factor model, the term in the optimizer (v7.1) |
+# | 16 | Summary, registry, runtimes |
 #
 # **Conventions.** Yields in percent, moves and concessions in bp. A request is a bid; the markout of a win is `100 (y_trade - y_exit)`, positive when
 # the bond richened after the desk bought it. "Production" is the logged quote reproduced by the optimizer replay (checked). Every comparison is
@@ -96,7 +100,7 @@ C_BLUE, C_RED, C_GREEN, C_ORANGE, C_PURPLE, C_GREY, C_BROWN = '#4C72B0', '#C44E5
 @dataclass(frozen=True)
 class RunConfig:
     spec_version: str = 'width_charge_v1_0'
-    version: str = '7.0.0'                    # the notebook version (not a cache key: the data and code fingerprints decide what rebuilds)
+    version: str = '7.1.0'                    # the notebook version (not a cache key: the data and code fingerprints decide what rebuilds)
     # ---- window
     start_date: str = '2026-01-01'
     end_date: str = '2026-10-30'
@@ -150,6 +154,9 @@ class RunConfig:
     rpl_mismatch_pp: float = 0.1              # a pair is eligible for the headline when every month is levelled to within this many pp of requests
     bootstrap_reps: int = 500                 # request-day block bootstrap
     v6_check: bool = True                     # rebuild F and the earlier write-up's headline pair with that write-up's definitions and print them beside its numbers
+    # ---- the inventory term (Section 15)
+    inv_k: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0)              # bp charged on a request of median marginal risk
+    inv_hedged: bool = True                   # the form of record: the curve is hedged, the risk is the factors and the residual; False adds the curve as a factor
     dv01_trim_q: float = 0.99
     seed: int = 20260921
 
@@ -346,6 +353,13 @@ def group_decayed_sums(frame: pd.DataFrame, keys: list[str], cols: list[str], ha
 
 
 PRE_REGISTERED = {
+    'width_charge_v7_inventory': ('fixed 2026-12-02 before the section ran. The term is -gamma m_i with m_i = (S q)_i + z_i S_ii / 2: S the covariance of daily yield moves from the factor '
+                                  'model (factor covariance over every day strictly before the request date, the bond\'s trailing residual variance), q the DV01 of the WFTrade book after the last '
+                                  'fill strictly before the request date, z the request\'s DV01. Form of record: curve hedged (factors and residual); the unhedged form adds the curve as one factor. '
+                                  'gamma = k / median |m| on the reference month, k in {0.5, 1, 2, 4}. Three policies per k: added to production\'s charge as is; the same levelled monthly to '
+                                  'production\'s win count; in place of the manual charge, levelled. Open loop: the book is the desk\'s actual one. Read on: the variance the fills add to that '
+                                  'book against the base at the same win count, with D at the exact price and under the exit of record. The theory claims lower risk at about the same P&L, '
+                                  'so a lower risk added with D not below zero beyond its bootstrap interval, at the exact price and under the exit of record, is the result that would justify the closed-loop replay; nothing else is.'),
     'width_charge_v7': ('fixed 2026-12-01 before this notebook ran, after the review of the v6 reproduction write-up. (1) The scoring population is the winnable requests with a logged '
                         'yield and bid price, a positive DV01, an anchor price from the service and an exact threshold, the same for every policy including production; every levelling targets production\'s win '
                         'count on that population. (2) The exit of record is chosen by rule: among the exits with a value on every request (other-side print, last or first inside the horizon, '
@@ -2707,13 +2721,237 @@ record('band_vs_manual', wins=flat_records(BVM_WINS.reset_index()), lost=flat_re
 print(f'[14-1] {time.perf_counter() - _m_t0:.0f}s')
 
 # %% [markdown]
-# ## 15. Summary
+# ## 15. The inventory term: what a request adds to the risk of the book
 #
-# The results in the order a reader should take them: is the machine valid, what is the exit, what does the band term do beside the manual charge,
-# what is the manual charge worth over the formula and does the band recover any of it. Then the registry and the runtimes.
+# Every term tried so far prices the bond on its own (its band, its expected markout, its margin). The inventory models of market making price it
+# against what the desk already holds. In Ho and Stoll, Avellaneda and Stoikov, and Gueant's RFQ model for bonds, the cost that enters exactly where our
+# charge `c` sits is the change in the risk of the book from adding the trade. With a book of DV01 exposures `q` (dollars per bp, by bond), a covariance
+# `S` of daily yield moves (bp squared) and a request of DV01 `z` in bond `i`, the variance of the book rises by `2 z (S q)_i + z^2 S_ii`, so the cost per
+# unit of the request, in bp of yield, is
+#
+# `m_i = (S q)_i + z S_ii / 2`, charged as `gamma x m_i`.
+#
+# - `(S q)_i` is the **covariance of the bond with the book**: large when the book is already long what this bond loads on, small or negative when the
+#   bond diversifies it. It is the same for every size, moves with the book from day to day, and is what makes the term different from a band.
+# - `z S_ii / 2` is the **own-size term**: the bond's own variance times the size of the request.
+#
+# **The covariance** comes from the factor model of Section 3, which was built for this decomposition: a bond's daily move is the MMD curve's move, plus
+# `beta' f`, plus a residual. Two forms. *Hedged* (the form of record): the curve is hedged, so `S = B Sigma_f B' + diag(residual variance)`, with
+# `Sigma_f` the covariance of the daily factor returns over every day before the request date and the residual variance the bond's trailing one. *Unhedged*
+# adds the curve as one more factor every bond loads on with weight one (the day's median MMD move), which makes the term mostly "the book's net DV01
+# times the variance of rates", the same for every bond on a day.
+#
+# **The book** is WFTrade's: the position in each CUSIP after the last fill strictly before the request date, turned into DV01 with the bond's DV01
+# from the pricing service at our quotes (the panel's duration where the bond was never quoted). A bond without loadings takes the mean loading of its
+# day, key group and tenor bucket.
+#
+# **The scale.** `gamma` is the one free number. As for the band, it is set by `k`: `gamma = k / median |m|` on the reference month's winnable requests,
+# so `k` is the bp charged on a typical request. The term is `b = -gamma m`: a charge where the request adds risk, a credit where it removes it.
+#
+# **What is and is not tested here.** The term is computed against the book the desk actually had (open loop). A policy that wins different bonds would
+# have had a different book the next day, and its quotes would have followed; that closed-loop replay is the next step if this one shows something.
+# What this section can say: whether the risk model describes the book (predicted against realised daily P&L); whether the marginal risk is something
+# production's charges do not already price; and, at the same number of wins, whether the term moves the desk to fills that add less risk to the book
+# and what that costs or earns per request. The theory promises less risk for about the same P&L, not more P&L, so each policy is reported with the
+# risk its fills add: the standard deviation of one day's move of the day's purchases, counting their covariance with the book. A policy can lower
+# that simply by buying less DV01 at the same number of wins, so the DV01 bought and the risk per unit of DV01 are beside it. The reading fixed in
+# advance: a k is worth the closed-loop replay if, at production's win count, it lowers the risk added and its D is not below zero beyond its
+# bootstrap interval, both at the exact price and under the exit of record.
 
 # %%
-CELL_T('15. Summary and registry [1]')
+CELL_T('15. The inventory term: the book and its risk [1]')
+_iv_t0 = time.perf_counter()
+INV_K = CFG.selected_k; INV_DAYS = np.unique(_dnv[_tm]); _iv_nd = len(INV_DAYS)
+# ---- the book at the start of each request day: the position after the last WFTrade fill strictly before it
+_iv_ev = WF_BOOK.groupby(['cusip', 'date'], sort=False).tail(1)[['cusip', 'date', 'pos_after']]
+_iv_pos = _iv_ev.pivot(index='date', columns='cusip', values='pos_after').sort_index().ffill().fillna(0.0)
+_iv_ix = _iv_pos.index.to_numpy('datetime64[ns]').searchsorted(INV_DAYS, side='left') - 1
+INV_CUS = _iv_pos.columns.astype(str).to_numpy(); _iv_par = np.where((_iv_ix >= 0)[:, None], _iv_pos.to_numpy(float)[np.maximum(_iv_ix, 0)], 0.0)        # days x bonds, par
+# DV01 per 100 par of each bond: the service's at our quotes where the bond was quoted, else the panel's duration x price
+_iv_dv_q = pd.Series(_dvp).groupby(_cus).median()
+_iv_pan = raw_panel.assign(cusip=raw_panel['cusip'].astype(str)).sort_values('date', kind='stable').drop_duplicates('cusip', keep='last').set_index('cusip')
+_iv_dv_p = pd.to_numeric(_iv_pan['modified_duration_lag1'], errors='coerce') * pd.to_numeric(_iv_pan['closing_price'], errors='coerce') / 1e4
+_iv_dv = _iv_dv_q.reindex(INV_CUS); _iv_dv_src = np.where(_iv_dv.notna() & (_iv_dv > 0), 'pricing service', 'panel duration'); _iv_dv = _iv_dv.where(_iv_dv > 0).fillna(_iv_dv_p.reindex(INV_CUS))
+_iv_dv_src = np.where(_iv_dv.notna().to_numpy(), _iv_dv_src, 'median of the book'); _iv_dv = _iv_dv.fillna(float(np.nanmedian(_iv_dv))).to_numpy(float)
+INV_Q = _iv_par / 100.0 * _iv_dv[None, :]                                                                                                       # days x bonds, dollars per bp
+_iv_d, _iv_j = np.nonzero(INV_Q); _iv_q = INV_Q[_iv_d, _iv_j]
+# ---- loadings and residual variance of each position, from the bond's last residual row strictly before the day; the day's mean where the bond has none
+_iv_lr = last_row_before(INV_DAYS[_iv_d], INV_CUS[_iv_j], resid, beta_cols + ['resid_sd']); _iv_b = _iv_lr[beta_cols].to_numpy(float); _iv_s = pd.to_numeric(_iv_lr['resid_sd'], errors='coerce').to_numpy(float)
+_iv_hb = np.isfinite(_iv_b).all(axis=1); _iv_bm = pd.DataFrame(np.where(_iv_hb[:, None], _iv_b, np.nan)).groupby(_iv_d).transform('mean').to_numpy(float)
+_iv_b = np.where(_iv_hb[:, None], _iv_b, np.nan_to_num(_iv_bm)); _iv_sm = pd.Series(_iv_s).groupby(_iv_d).transform('median').to_numpy(float); _iv_s2 = np.nan_to_num(np.where(np.isfinite(_iv_s), _iv_s, _iv_sm)) ** 2
+INV_E = np.zeros((_iv_nd, INV_K)); np.add.at(INV_E, _iv_d, _iv_q[:, None] * _iv_b)                                                           # the book's factor exposure, dollars per unit of factor
+INV_S2Q = np.zeros_like(INV_Q); INV_S2Q[_iv_d, _iv_j] = _iv_s2 * _iv_q                                                                        # residual variance x position, by bond
+_iv_idio = np.bincount(_iv_d, weights=_iv_s2 * _iv_q ** 2, minlength=_iv_nd); INV_QTOT = INV_Q.sum(axis=1)
+# ---- the covariance of the daily factor returns over every day strictly before the request day (expanding), and the variance of the curve's daily move
+_iv_f = np.nan_to_num(_fday.to_numpy(float)); _iv_n = np.searchsorted(_fidx, INV_DAYS, side='left')
+_iv_c1 = np.vstack([np.zeros(INV_K), np.cumsum(_iv_f, axis=0)]); _iv_c2 = np.concatenate([np.zeros((1, INV_K, INV_K)), np.cumsum(_iv_f[:, :, None] * _iv_f[:, None, :], axis=0)])
+_iv_ok = _iv_n >= max(int(CFG.level_signal_window), INV_K + 2); _iv_nn = np.maximum(_iv_n, 2).astype(float)
+INV_SIG = np.where(_iv_ok[:, None, None], (_iv_c2[_iv_n] - _iv_c1[_iv_n][:, :, None] * _iv_c1[_iv_n][:, None, :] / _iv_nn[:, None, None]) / (_iv_nn[:, None, None] - 1.0), 0.0)
+_iv_l = np.nan_to_num(resid.groupby('date')['mmd_move_bp'].median().reindex(_fday.index).to_numpy(float)); _iv_l1 = np.r_[0.0, np.cumsum(_iv_l)]; _iv_l2 = np.r_[0.0, np.cumsum(_iv_l ** 2)]
+INV_VL = np.where(_iv_ok, (_iv_l2[_iv_n] - _iv_l1[_iv_n] ** 2 / _iv_nn) / (_iv_nn - 1.0), 0.0)
+_iv_fac = np.einsum('dk,dkl,dl->d', INV_E, INV_SIG, INV_E); INV_SD = {'hedged': np.sqrt(np.maximum(_iv_fac + _iv_idio, 0.0)), 'unhedged': np.sqrt(np.maximum(_iv_fac + _iv_idio + INV_VL * INV_QTOT ** 2, 0.0))}
+_iv_qsh = lambda m: float(np.abs(_iv_q[m]).sum() / max(np.abs(_iv_q).sum(), 1e-12))   # noqa: E731
+BOOK_AUDIT = {'request days': int(_iv_nd), 'days with a factor covariance': int(_iv_ok.sum()), 'bonds ever held': int((np.abs(INV_Q).sum(axis=0) > 0).sum()), 'DV01 from the pricing service (share of book DV01)': _iv_qsh(_iv_dv_src[_iv_j] == 'pricing service'),
+              'DV01 from the panel duration': _iv_qsh(_iv_dv_src[_iv_j] == 'panel duration'), 'own loadings (share of book DV01)': _iv_qsh(_iv_hb), 'own residual variance': _iv_qsh(np.isfinite(_iv_s)), 'short positions (share of book DV01)': _iv_qsh(_iv_q < 0)}
+print('The book at the start of each request day, from WFTrade:', {k: round(v, 4) if isinstance(v, float) else v for k, v in BOOK_AUDIT.items()})
+_iv_mo = pd.Series(INV_DAYS).dt.to_period('M').astype(str).to_numpy()
+BOOK_M = pd.DataFrame({'month': _iv_mo, 'positions': (INV_Q != 0).sum(axis=1), 'par ($mm)': _iv_par.sum(axis=1) / 1e6, 'net DV01 ($k per bp)': INV_QTOT / 1e3, 'sd1': INV_SD['hedged'] / 1e3, 'fac': np.sqrt(np.maximum(_iv_fac, 0.0)) / 1e3, 'idio': np.sqrt(_iv_idio) / 1e3,
+                       'sd2': INV_SD['unhedged'] / 1e3, 'sigL': np.sqrt(INV_VL)}).groupby('month').mean().rename(columns={'sd1': '1-day sd, curve hedged ($k)', 'fac': '... factor part ($k)', 'idio': '... residual part ($k)', 'sd2': '1-day sd, unhedged ($k)', 'sigL': 'sd of the curve\'s daily move (bp)'})
+print('The book by month (averages over the request days):'); display(BOOK_M.round(3))
+# ---- does the risk model describe the book? the realised daily P&L of the prior position (Section 7, marked to the closing marks, not hedged) against the predicted unhedged sd
+_iv_pnl = PC_DAILY['position'].reindex(pd.DatetimeIndex(INV_DAYS)).to_numpy(float); _iv_v = np.isfinite(_iv_pnl) & (INV_SD['unhedged'] > 0) & _iv_ok
+_iv_z = _iv_pnl[_iv_v] / INV_SD['unhedged'][_iv_v]
+BOOK_VAL = {'days': int(_iv_v.sum()), 'sd of realised P&L / predicted sd (1 = the model sizes the book right)': float(np.std(_iv_z)) if _iv_v.sum() > 5 else np.nan, 'share of days inside +-2 predicted sd': float((np.abs(_iv_z) <= 2).mean()) if _iv_v.sum() > 5 else np.nan,
+            'correlation of |realised P&L| with the predicted sd': float(np.corrcoef(np.abs(_iv_pnl[_iv_v]), INV_SD['unhedged'][_iv_v])[0, 1]) if _iv_v.sum() > 5 else np.nan, 'realised daily sd ($k)': float(np.std(_iv_pnl[_iv_v]) / 1e3) if _iv_v.sum() > 5 else np.nan,
+            'predicted daily sd, mean ($k)': float(INV_SD['unhedged'][_iv_v].mean() / 1e3) if _iv_v.any() else np.nan}
+print('The risk model against the book\'s realised daily P&L (prior position, unhedged):', {k: round(v, 4) if isinstance(v, float) else v for k, v in BOOK_VAL.items()})
+fig, ax = plt.subplots(1, 3, figsize=(20, 4.5)); _iv_dd = pd.DatetimeIndex(INV_DAYS)
+ax[0].plot(_iv_dd, INV_QTOT / 1e3, color=C_BLUE); ax[0].set_title('The book\'s net DV01 at the start of the day ($k per bp)', fontsize=10)
+ax[1].plot(_iv_dd, INV_SD['hedged'] / 1e3, color=C_GREEN, label='curve hedged'); ax[1].plot(_iv_dd, INV_SD['unhedged'] / 1e3, color=C_RED, label='unhedged'); ax[1].legend(fontsize=8); ax[1].set_title('Predicted 1-day sd of the book ($k)', fontsize=10)
+ax[2].bar(_iv_dd, _iv_pnl / 1e3, color=C_GREY, width=1.0, label='realised P&L of the prior position'); ax[2].plot(_iv_dd, 2 * INV_SD['unhedged'] / 1e3, color=C_RED, lw=0.8, label='+-2 predicted sd (unhedged)'); ax[2].plot(_iv_dd, -2 * INV_SD['unhedged'] / 1e3, color=C_RED, lw=0.8)
+ax[2].legend(fontsize=8); ax[2].set_title('Realised daily P&L of the book against the model\'s band ($k)', fontsize=10)
+savefig('15_book')
+record('inventory_book', audit=BOOK_AUDIT, by_month=flat_records(BOOK_M), validation=BOOK_VAL, seconds=time.perf_counter() - _iv_t0)
+print(f'[15-1] {time.perf_counter() - _iv_t0:.0f}s')
+
+# %%
+CELL_T('15. The inventory term: the marginal risk of a request [2]')
+_iv_t1 = time.perf_counter()
+_iv_r = np.flatnonzero(_tm); _iv_rd = np.full(N, -1); _iv_rd[_iv_r] = np.searchsorted(INV_DAYS, _dnv[_iv_r])
+# loadings and residual variance of the request's bond: its own, else the mean of its day x key group x tenor bucket, else of its day
+_iv_keys = [_iv_rd[_iv_r], _kgrp[_iv_r].astype(str), np.asarray(_rq_tb).astype(str)[_iv_r]]
+_iv_bo = pd.DataFrame(np.where(_has_beta[_iv_r][:, None], _beta[_iv_r], np.nan)); _iv_b1 = _iv_bo.groupby(_iv_keys).transform('mean').to_numpy(float); _iv_b2 = _iv_bo.groupby(_iv_keys[0]).transform('mean').to_numpy(float)
+INV_BETA = np.zeros((N, INV_K)); INV_BETA[_iv_r] = np.where(_has_beta[_iv_r][:, None], _beta[_iv_r], np.where(np.isfinite(_iv_b1), _iv_b1, np.nan_to_num(_iv_b2)))
+_iv_so = pd.Series(IDV[_iv_r] ** 2); _iv_s1 = _iv_so.groupby(_iv_keys).transform('median').to_numpy(float); _iv_s2r = _iv_so.groupby(_iv_keys[0]).transform('median').to_numpy(float)
+INV_S2 = np.zeros(N); INV_S2[_iv_r] = np.where(np.isfinite(IDV[_iv_r]), IDV[_iv_r] ** 2, np.where(np.isfinite(_iv_s1), _iv_s1, np.nan_to_num(_iv_s2r)))
+INV_SRC = np.full(N, 'not scored', dtype=object); INV_SRC[_iv_r] = np.where(_has_beta[_iv_r], 'own loadings', np.where(np.isfinite(_iv_b1).all(axis=1), 'day x key group x tenor bucket', 'day'))
+# the position already held in the request's own bond, and the residual variance x position of that bond
+_iv_col = pd.Series(np.arange(len(INV_CUS)), index=INV_CUS).reindex(_cus[_iv_r]).to_numpy(float); _iv_in = np.isfinite(_iv_col); _iv_cc = np.where(_iv_in, _iv_col, 0).astype(int)
+INV_QOWN = np.zeros(N); INV_QOWN[_iv_r] = np.where(_iv_in, INV_Q[_iv_rd[_iv_r], _iv_cc], 0.0)
+_iv_SB = np.einsum('nkl,nl->nk', INV_SIG[_iv_rd[_iv_r]], INV_BETA[_iv_r]); _iv_z = _usd[_iv_r]
+_iv_cross_f = (_iv_SB * INV_E[_iv_rd[_iv_r]]).sum(axis=1); _iv_cross_i = INV_S2[_iv_r] * INV_QOWN[_iv_r]; _iv_var_i = (_iv_SB * INV_BETA[_iv_r]).sum(axis=1) + INV_S2[_iv_r]
+_iv_vl = INV_VL[_iv_rd[_iv_r]]; _iv_ready = _iv_ok[_iv_rd[_iv_r]] & np.isfinite(_iv_z)
+INV_PARTS = {nm: np.full(N, np.nan) for nm in ('covariance with the book: factors', 'covariance with the book: own bond', 'own size', 'curve: the book', 'curve: own size')}
+for nm, v in zip(INV_PARTS, (_iv_cross_f, _iv_cross_i, _iv_z * _iv_var_i / 2.0, _iv_vl * INV_QTOT[_iv_rd[_iv_r]], _iv_z * _iv_vl / 2.0)):
+    INV_PARTS[nm][_iv_r] = np.where(_iv_ready, v, np.nan)
+M_INV = {'hedged': INV_PARTS['covariance with the book: factors'] + INV_PARTS['covariance with the book: own bond'] + INV_PARTS['own size']}; M_INV['unhedged'] = M_INV['hedged'] + INV_PARTS['curve: the book'] + INV_PARTS['curve: own size']
+INV_FORM = 'hedged' if CFG.inv_hedged else 'unhedged'; _iv_ref = (_month == WREF_M) & _winable
+INV_REF = {f: float(np.nanmedian(np.abs(M_INV[f][_iv_ref]))) for f in M_INV}
+assert all(np.isfinite(v) and v > 0 for v in INV_REF.values()), f'no marginal risk on the reference month {WREF_M}: the book or the factor covariance is empty there ({INV_REF})'
+
+
+def inv_b(k: float, form: str = INV_FORM) -> np.ndarray:
+    """The inventory term in bp, added to the optimizer's charge: -k m / median |m|, so a request that adds risk to the book is charged and one that removes risk is credited."""
+    return -float(k) * M_INV[form] / INV_REF[form]
+
+
+_iv_w = _tmw & np.isfinite(M_INV['hedged'])
+print(f'marginal risk on {float(_iv_w.sum() / max(_tmw.sum(), 1)):.1%} of test winnable requests | loadings from: {pd.Series(INV_SRC[_tmw]).value_counts(normalize=True).round(4).to_dict()} | the bond is already in the book on {float((INV_QOWN[_tmw] != 0).mean()):.2%} | '
+      f'scale (median |m| on {WREF_M}, dollars x bp): {({f: round(v, 1) for f, v in INV_REF.items()})} | form of record: {INV_FORM}')
+_iv_rows = []
+for f in M_INV:
+    for m in TEST_M:
+        s = _iv_w & (_month == m); b1 = inv_b(1.0, f)[s]; tot = np.abs(M_INV[f][s])
+        _iv_rows.append({'form': f, 'month': m, 'requests': int(s.sum()), 'term at k = 1: median (bp)': float(np.median(b1)), 'p5 (bp)': float(np.percentile(b1, 5)), 'p95 (bp)': float(np.percentile(b1, 95)), 'credited (the request removes risk)': float((b1 > 0).mean()),
+                         'share of |m|: covariance with the book': float(np.nanmedian(np.abs(INV_PARTS['covariance with the book: factors'][s] + INV_PARTS['covariance with the book: own bond'][s] + (INV_PARTS['curve: the book'][s] if f == 'unhedged' else 0.0)) / np.where(tot > 0, tot, np.nan))),
+                         'sd within the day / sd overall': float(pd.Series(b1).groupby(_dnv[s]).std().mean() / np.std(b1)) if np.std(b1) > 0 else np.nan})
+INV_TERM = pd.DataFrame(_iv_rows).set_index(['form', 'month'])
+print('The inventory term at k = 1 by month (negative = a charge). "sd within the day / sd overall" near 0 means the term is a daily level, the same for every bond; near 1 means it tells bonds apart:'); display(INV_TERM.round(4))
+# is it something production already prices? the term against production's own charges, the band and the size
+_iv_e = _iv_w & _eval; _iv_x = M_INV[INV_FORM][_iv_e]
+INV_CORR = pd.Series({nm: float(pd.Series(_iv_x).corr(pd.Series(v[_iv_e]), method='spearman')) for nm, v in (('production risk charge', _rsk), ('production liquidity charge', _liq), ('manual charge', _man), ('band half-width', _H0), ('request DV01 ($ per bp)', _usd),
+                                                                                                       ('own-size part', INV_PARTS['own size']), ('covariance-with-the-book part', INV_PARTS['covariance with the book: factors']))}, name='rank correlation with the marginal risk')
+print(f'Rank correlation of the marginal risk ({INV_FORM}) with what production and the earlier sections already use, scored winnable requests:'); display(INV_CORR.to_frame().round(3))
+# production's wins by quintile of the marginal risk: what the fills did afterwards
+_iv_p = _iv_e & _wlog & S_OK; _iv_q5 = np.full(N, -1); _iv_q5[_iv_p] = pd.Series(M_INV[INV_FORM][_iv_p]).groupby(_month[_iv_p]).transform(lambda s: pd.qcut(s.rank(method='first'), 5, labels=False)).to_numpy() + 1
+_iv_hold = np.full(N, np.nan); _iv_hm = WF_MATCH[WF_MATCH['sold_par'] > 0]; _iv_hold[_iv_hm['bt_row'].to_numpy(int)] = _iv_hm['hold_bdays'].to_numpy(float)
+INV_WINS = pd.DataFrame({'q': _iv_q5[_iv_p], 'm': inv_b(1.0)[_iv_p], 'usd': _usd[_iv_p], 'man': _man[_iv_p], 'rsk': _rsk[_iv_p], 'n': M_REC_N[_iv_p], 'real': _M_REAL[_iv_p], 'hold': _iv_hold[_iv_p], 'pnl': (M_REC_N * _usd)[_iv_p]}).groupby('q').agg(
+    **{'wins': ('m', 'size'), 'term at k = 1, median (bp)': ('m', 'median'), 'DV01, median ($ per bp)': ('usd', 'median'), 'manual charge, mean (bp)': ('man', 'mean'), 'production risk charge, mean (bp)': ('rsk', 'mean'), 'markout of record, net: mean (bp)': ('n', 'mean'),
+       '... sd (bp)': ('n', 'std'), 'realised round trip: mean (bp)': ('real', 'mean'), '... sd (bp)': ('real', 'std'), 'days held, mean': ('hold', 'mean'), 'markout in dollars per fill: sd': ('pnl', 'std')})
+INV_WINS.index.name = 'marginal-risk quintile within the month (5 = adds most risk)'
+print('Production\'s wins by quintile of the marginal risk they added. If the measure is right the dispersion (sd) of what the fill did afterwards rises with the quintile; the theory makes no claim about the mean:'); display(INV_WINS.round(3))
+record('inventory_term', form=INV_FORM, scale=INV_REF, coverage=float(_iv_w.sum() / max(_tmw.sum(), 1)), loadings_from=pd.Series(INV_SRC[_tmw]).value_counts(normalize=True).round(5).to_dict(), by_month=flat_records(INV_TERM.reset_index()), correlations=INV_CORR.round(4).to_dict(),
+       wins_by_quintile=flat_records(INV_WINS), seconds=time.perf_counter() - _iv_t1)
+print(f'[15-2] {time.perf_counter() - _iv_t1:.0f}s')
+
+# %%
+CELL_T('15. The inventory term in the optimizer: with the manual charge kept, and in its place [3]')
+_iv_t2 = time.perf_counter()
+_iv_evd = np.unique(_iv_rd[ROWS_S][_eval[ROWS_S]]); _iv_ndm = max(len(_iv_evd) / max(len(EVAL_M), 1), 1.0)
+
+
+def risk_added(p: dict, form: str = INV_FORM) -> dict:
+    """The risk a policy's fills add to the book the desk had: per scored day, the change in the book's 1-day variance from the day's wins taken together
+    (their own variance plus twice their covariance with the start-of-day book); reported as the root of the mean daily change, in $k, with the DV01 bought."""
+    r = p['rows']; win = p['w'] & _eval[r] & np.isfinite(_usd[r]) & (_iv_rd[r] >= 0); rr = r[win]; d = _iv_rd[rr]; z = _usd[rr]
+    A = np.zeros((_iv_nd, INV_K)); np.add.at(A, d, z[:, None] * INV_BETA[rr]); W = np.bincount(d, weights=z, minlength=_iv_nd)
+    dv = np.einsum('dk,dkl,dl->d', A, INV_SIG, A) + 2.0 * np.einsum('dk,dkl,dl->d', A, INV_SIG, INV_E)
+    g = pd.DataFrame({'d': d, 'c': _cus[rr], 'z': z, 'q': INV_QOWN[rr], 's2': INV_S2[rr]}).groupby(['d', 'c'], sort=False).agg(w=('z', 'sum'), q=('q', 'first'), s2=('s2', 'mean')).reset_index()
+    dv += np.bincount(g['d'].to_numpy(), weights=((2.0 * g['q'] * g['w'] + g['w'] ** 2) * g['s2']).to_numpy(float), minlength=_iv_nd)
+    if form == 'unhedged':
+        dv += INV_VL * (2.0 * INV_QTOT * W + W ** 2)
+    dv, W = dv[_iv_evd], W[_iv_evd]
+    return {'risk': float(np.sign(dv.mean()) * np.sqrt(abs(dv.mean())) / 1e3), 'dv01': float(W.mean() / 1e3), 'var': float(dv.mean())}
+
+
+_iv_pm_r = {f: risk_added(PM, f) for f in M_INV}; _iv_f_r = {f: risk_added(F, f) for f in M_INV}
+print(f'the risk production\'s fills added to the book, {EVAL_M[0]}..{EVAL_M[-1]}: 1-day sd of a day\'s purchases with their covariance with the book ${_iv_pm_r["hedged"]["risk"]:,.1f}k curve hedged, ${_iv_pm_r["unhedged"]["risk"]:,.1f}k unhedged, on ${_iv_pm_r["hedged"]["dv01"]:,.1f}k per bp of DV01 bought a day '
+      f'| the flat formula F at the same win count: ${_iv_f_r["hedged"]["risk"]:,.1f}k and ${_iv_f_r["unhedged"]["risk"]:,.1f}k on ${_iv_f_r["hedged"]["dv01"]:,.1f}k per bp')
+_iv_rows = []
+for form in M_INV:
+    for k in CFG.inv_k:
+        b = np.nan_to_num(np.round(inv_b(k, form), 2)); bb = b[ROWS_S][_eval[ROWS_S]]
+        for base_nm, cbase, pbase, levelled in (('manual charge kept, as is', _ch, PM, False), ('manual charge kept, at production\'s win count', _ch, PM, True), ('in place of the manual charge, at production\'s win count', _c_base, F, True)):
+            p = run_policy(f'inventory | {form} | k {k:g} | {base_nm}', cbase + b, level=levelled); f = facts(p, PM); ra = risk_added(p, form); rb = risk_added(pbase, form)
+            sx, sr = d_stats(p, pbase, VAL['exact price']), d_stats(p, pbase, VAL[VAL_REC]); cp = capture(p, PM, F, VAL[VAL_REC]) if pbase is F else {'capture': np.nan, 'readable': False}
+            _iv_rows.append({'form': form, 'k': float(k), 'policy': base_nm, 'against': 'F' if pbase is F else 'production', 'charged': float((bb < 0).mean()), 'credited': float((bb > 0).mean()), 'level, mean (bp)': float(p['levels']['level (bp)'].mean()) if levelled else 0.0,
+                             'wins kept vs production': f'{f["wins kept"]:,} ({f["kept share"]:.1%})', 'kept share': f['kept share'], 'new wins': f['new wins'], 'net wins': f['net wins'], f'total win rate (prod {f["win rate, base"]:.2%})': f['win rate'],
+                             'cover change on kept wins (cents per 100 par)': f['cover change on kept wins (cents per 100 par)'], 'paid over the print on new wins (cents per 100 par)': f['paid over the print on new wins (cents per 100 par)'],
+                             'D | exact price (bp)': sx['D (bp)'], 't | exact': sx['t'], 'p5 | exact': sx['p5'], 'p95 | exact': sx['p95'], f'D | {VAL_REC} (bp)': sr['D (bp)'], 't | record': sr['t'], 'p5 | record': sr['p5'], 'p95 | record': sr['p95'], '$k per month | record': sr['$k per month'],
+                             'risk added ($k, 1-day sd)': ra['risk'], 'risk added vs the base': np.sqrt(max(ra['var'], 0.0) / rb['var']) - 1.0 if rb['var'] > 0 else np.nan, 'DV01 bought vs the base': ra['dv01'] / rb['dv01'] - 1.0 if rb['dv01'] > 0 else np.nan,
+                             'risk per unit of DV01 vs the base': np.sqrt(max(ra['var'], 0.0) / rb['var']) / (ra['dv01'] / rb['dv01']) - 1.0 if min(rb['var'], rb['dv01'], ra['dv01']) > 0 else np.nan,
+                             'capture': cp['capture'] if cp['readable'] else np.nan, 'valued on the tangent': f['valued on the tangent']})
+            del p
+INV_POL = pd.DataFrame(_iv_rows).set_index(['form', 'policy', 'k']).sort_index(); policy_log('the inventory term')
+INV_POL['lower risk, D not below zero'] = (INV_POL['risk added vs the base'] < 0) & (INV_POL['p95 | record'] >= 0) & (INV_POL['p95 | exact'] >= 0) & INV_POL.index.get_level_values('policy').str.contains('win count')   # the pre-registered reading, on the levelled policies
+_iv_show = [c for c in INV_POL.columns if c != 'kept share']
+for form in M_INV:
+    print(f'\nTHE INVENTORY TERM, {form}{" (the form of record)" if form == INV_FORM else ""}, {EVAL_M[0]}..{EVAL_M[-1]}. D is against the base named in "against" (bp per request); "risk added vs the base" is the change in the 1-day sd the fills add to the book; cover change: minus is better:')
+    display(INV_POL.loc[form][_iv_show].round(4))
+_iv_a = INV_POL.loc[(INV_FORM, 'manual charge kept, at production\'s win count')]; _iv_c = INV_POL.loc[(INV_FORM, 'in place of the manual charge, at production\'s win count')]
+
+
+def _iv_line(t: pd.DataFrame, base: str) -> str:
+    ok = t.index[t['lower risk, D not below zero'].to_numpy()]
+    if not len(ok):
+        return f'no k lowers the risk the fills add without D against {base} falling below zero beyond its interval at the exact price or under the exit of record'
+    k = float(max(ok)); r = t.loc[k]
+    return (f'k = {", ".join(f"{x:g}" for x in ok)} lower the risk with D against {base} not below zero; at the largest of them, k = {k:g}: risk added {r["risk added vs the base"]:+.1%} (per unit of DV01 {r["risk per unit of DV01 vs the base"]:+.1%}, DV01 bought {r["DV01 bought vs the base"]:+.1%}), '
+            f'{r["kept share"]:.1%} of production\'s wins kept, D {r["D | exact price (bp)"]:+.4f} bp at the exact price (t {r["t | exact"]:.1f}, interval {r["p5 | exact"]:+.4f} to {r["p95 | exact"]:+.4f}) and {r[f"D | {VAL_REC} (bp)"]:+.4f} bp under the exit of record (t {r["t | record"]:.1f}, interval {r["p5 | record"]:+.4f} to {r["p95 | record"]:+.4f})')
+
+
+INV_READ = (f'Inventory term ({INV_FORM} form; open loop on the desk\'s actual book; the risk model puts the book\'s daily sd at {1.0 / BOOK_VAL["sd of realised P&L / predicted sd (1 = the model sizes the book right)"]:.2f} times the realised one). '
+            f'With the manual charge kept, at production\'s win count: {_iv_line(_iv_a, "production")}. In place of the manual charge: {_iv_line(_iv_c, "F")}.')
+print('\nREADING:', INV_READ)
+fig, ax = plt.subplots(1, 2, figsize=(15, 4.8))
+for (form, pol), g in INV_POL.reset_index().groupby(['form', 'policy']):
+    if 'win count' in pol:
+        ax[0 if 'kept' in pol else 1].plot(100.0 * g['risk added vs the base'], g[f'D | {VAL_REC} (bp)'], 'o-', label=form); [ax[0 if 'kept' in pol else 1].annotate(f'k={k:g}', (100.0 * x, y), fontsize=7) for k, x, y in zip(g['k'], g['risk added vs the base'], g[f'D | {VAL_REC} (bp)'])]
+for a_, ttl in zip(ax, ('Manual charge kept, at production\'s win count: against production', 'In place of the manual charge: against the flat formula F')):
+    a_.axhline(0, color='k', lw=0.5); a_.axvline(0, color='k', lw=0.5); a_.set_xlabel('change in the variance the fills add to the book (%)'); a_.set_ylabel(f'D, {VAL_REC} (bp per request)'); a_.set_title(ttl, fontsize=10); a_.legend(fontsize=8)
+savefig('15_inventory_policies')
+record('inventory_policies', form=INV_FORM, table=flat_records(INV_POL.reset_index()), production_risk=_iv_pm_r, formula_risk=_iv_f_r, reading=INV_READ, seconds=time.perf_counter() - _iv_t2)
+print(f'[15-3] {time.perf_counter() - _iv_t2:.0f}s')
+
+# %% [markdown]
+# ## 16. Summary
+#
+# The results in the order a reader should take them: is the machine valid, what is the exit, what does the band term do beside the manual charge,
+# what is the manual charge worth over the formula and does the band recover any of it, and what the inventory term does to the risk the fills add to
+# the book. Then the registry and the runtimes.
+
+# %%
+CELL_T('16. Summary and registry [1]')
 _rec = D_PM_F.loc[VAL_REC]; _ex = D_PM_F.loc['exact price']; _hr = HEAD.loc[VAL_REC]; _hx = HEAD.loc['exact price']
 _bbest = _sb['cover change on kept wins (cents per 100 par)'].astype(float).idxmin(); _bb = STAGE_B.loc[_bbest]
 _chk = (f' Reproduction check against the earlier write-up: largest absolute gap on D(PM, F) {V6_CHECK.loc[[i for i in V6_CHECK.index if i.startswith("D(PM, F)")], "here - write-up"].abs().max():.4f} bp, on F\'s kept share '
@@ -2727,6 +2965,7 @@ SUMMARY = (
     f'Replacement test: F keeps {F_FACTS["kept share"]:.1%} of production\'s wins at the same count. D(PM, F) is {_ex["D (bp)"]:+.4f} bp at the exact price (t {_ex["t"]:.1f}) and {_rec["D (bp)"]:+.4f} bp under the exit of record (t {_rec["t"]:.1f}, interval {_rec["p5"]:+.4f} to {_rec["p95"]:+.4f}). '
     f'{EXIT_SENS_READ} Headline pair charge {HEADLINE[0]:g} / credit {HEADLINE[1]:g} (chosen on {WREF_M}): D(V, F) {_hx["D(V, F) D (bp)"]:+.4f} bp at the exact price (t {_hx["D(V, F) t"]:.1f}), {_hr["D(V, F) D (bp)"]:+.4f} bp under the exit of record (t {_hr["D(V, F) t"]:.1f}); '
     + (f'capture {_hr["capture"]:+.1%} (interval {_hr["capture p5"]:+.1%} to {_hr["capture p95"]:+.1%}).' if bool(_hr['readable']) else 'the capture is not readable under the exit of record because D(PM, F) is not positive beyond its noise.'))
+SUMMARY += ' ' + INV_READ
 print('SUMMARY:', SUMMARY)
 if PRICING_LOG:
     print('\nPricing service calls this run:'); display(pd.DataFrame(PRICING_LOG).groupby(['cell', 'endpoint'])[['new inputs', 'failed', 'answered but not priceable']].sum().assign(down=pd.DataFrame(PRICING_LOG).groupby(['cell', 'endpoint'])['down'].any()))
