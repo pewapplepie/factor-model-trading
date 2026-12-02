@@ -18,6 +18,23 @@
 | 10 | Where the edge comes from: by quintile of W, by key group, the attribution into common fills / new wins / wins given up, the adverse-selection table of production's own wins by W quintile | `10_edge` |
 | 11 | The candidate in one table; the variations; the monthly table; the summary line; registry and runtimes | `results_registry_width_charge.json` |
 
+## v7.2: the pricing client fix and the inventory term revised after its first run (2026-12-02)
+
+**The error.** The pricing service sends some answers as text, `'NaN'` included. The `price` column then held mixed types and `PricingStore.add` failed writing the shard. `_bt_post` now turns every number of the answer into a float (anything not finite is NaN), an answer with neither a price nor a yield is counted as "answered but not priceable", and `add` coerces the numeric columns before writing. The store's unit test covers it.
+
+**What the first run of Section 15 showed** (desk, July to October, absolute term): no request was ever credited (the book is long, every request is a purchase); the charge at k = 1 grew from 1 bp in June to 6.8 bp in October with the book; with the manual charge kept the term lost at every k (D at the exact price -0.022 to -0.074 bp, t -5 to -11); in place of the manual charge it met the reading only by buying 14 to 44% less DV01 while risk per unit of DV01 rose 2.5 to 12%. The quintile table tested the bond's own variance, which is 0.1% of the term.
+
+**The revision.**
+
+- *Relative term* (`inv_kind = 'relative'`, the form of record): `b = -k (m / m_ref - 1)`, `m_ref` the marginal risk of the average winnable request of the previous 20 request days against today's book. Known at the open, scales with the book, credits about half the requests. `k` is the bp per 100% of excess marginal risk. The absolute kind stays in the term table.
+- *Levelling at equal DV01* as well as at equal win count; the flat formula F is levelled the same way as the policy compared with it. One optimizer pass per policy serves every levelling (17 new policy quotes in all, on the form of record).
+- *The reading*: on the DV01-levelled policies, less risk per unit of DV01 than the base and D not below zero beyond its interval at the exact price and under the exit of record. This was fixed after the first run and is recorded as such in the pre-registration.
+- *A direct test of the covariance*: the product of the bond's and the book's next-day moves in excess of the curve against the model's `(S q)_i` (slope, day-clustered t, and by quintile); the squared move against `S_ii`.
+- *The age of the book*: DV01-weighted days since each position was last zero, and the share held more than 30 days, by month. A book that only grows and never closes its positions points at exits WFTrade does not see.
+- *Production's wins* by marginal-risk quintile and by whether the desk already held the bond (round trip, days held).
+
+To send back: the book table (with the two age columns) and the validation dictionary; the term table; the correlation table; the two covariance tables; the two wins tables; the policy table; the READING.
+
 ## v7.1: the inventory term (2026-12-02)
 
 Section 15 of `muni_width_charge_research_v7` adds the term the inventory models of market making put where our charge sits (Ho and Stoll; Avellaneda and Stoikov; Gueant's RFQ model for bonds): the risk a request adds to the book the desk holds. Sections 1 to 14 are unchanged, so a rerun reads their stages and policy quotes from the cache and only Section 15 computes (24 new policy quotes).
